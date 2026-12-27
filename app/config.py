@@ -34,6 +34,7 @@ class Settings:
     epub_tag: str
     flat_downloads: bool
     cover_generation_enabled: bool
+    log_level: str
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -43,7 +44,7 @@ class Settings:
             max_delay=float(os.getenv("AO3_MAX_DELAY", "6")),
             max_retries=int(os.getenv("MAX_RETRIES", "5")),
             backoff_base=float(os.getenv("RETRY_BACKOFF_BASE", "30")),
-            backoff_cap=float(os.getenv("RETRY_BACKOFF_CAP", "600")),
+            backoff_cap=float(os.getenv("RETRY_BACKOFF_CAP", "120")),
             retry_after_cap=float(os.getenv("RETRY_AFTER_CAP", "1800")),
             request_timeout=float(os.getenv("REQUEST_TIMEOUT", "120")),
             downloads_dir=Path(os.getenv("DOWNLOADS_DIR", "/app/downloads")),
@@ -66,4 +67,5 @@ class Settings:
             flat_downloads=os.getenv("FLAT_DOWNLOADS", "false").strip().lower() in ("1", "true", "yes"),
             cover_generation_enabled=os.getenv("COVER_GENERATION_ENABLED", "true").strip().lower()
             in ("1", "true", "yes"),
+            log_level=os.getenv("LOG_LEVEL", "INFO"),
         )

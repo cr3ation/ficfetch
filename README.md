@@ -26,7 +26,9 @@ Every setting has a default, so it runs straight after a clone even without `.en
 1. **Search** by author (`missyuki1990`), tag/fandom (`Harry Potter`), keywords (`Sith OR Jedi`), or paste a work/chapter URL to grab one story. Separate several tags with commas (`Luke Skywalker, Darth Vader`) for works that have all of them. If AO3 can't list a tag — it doesn't exist, or isn't a common tag yet — the search stops and opens the **tag picker**: AO3's matching canonical tags, most used first, with type and use count, filterable as you type; pick one or more, or search all works for the text instead. **Find tag** opens the same picker at any time. The **Search guide** panel covers the advanced query operators, which work in Keywords searches.
 2. Pick a **format** and **sort** order (kudos, hits, word count…), and optionally open **Filters** (complete-only, word-count range, excluded tags).
 3. Hit **Search** — results stream into the activity log. Rows show stats and rating/WIP badges, and works you already have are marked **In library**. Click the Words/Kudos/Hits headers to re-sort locally.
-4. Tick what you want and **Download selected**. A progress bar and log track each one; duplicates are skipped automatically.
+4. Tick what you want and **Download selected**. They go into the queue, and you can carry on searching and adding more. A progress bar and log track each one; duplicates are skipped automatically.
+
+**Queue tab** — shows the story being downloaded, those waiting, those that failed and those finished in the last 24 hours. Remove or cancel a story, try a failed one again, or save a finished file. A story added on its own goes ahead of the rest of a big batch. Everyone sees the whole queue, but only the one who added a story, or an admin, can change it.
 
 **Library tab** — lists everything downloaded (from `./config/metadata.json`), filterable and sortable. Files still on disk offer **Download** and **Delete**; works Calibre has already imported are marked **Imported** and offer **Forget**, which drops the record so the work can be fetched again.
 
@@ -96,6 +98,7 @@ Set via `.env` — see [`.env.example`](.env.example) for the full annotated lis
 | `FLAT_DOWNLOADS` | `true` | Files in the root (required for Calibre) |
 | `EPUB_TAG` | `Fanfiction` | Tag embedded in EPUBs; empty disables |
 | `COVER_GENERATION_ENABLED` | `true` | Auto-generate EPUB covers; per-user style under Preferences |
+| `LOG_LEVEL` | `INFO` | Detail in `docker compose logs` |
 
 Rate-limit tuning (`AO3_MIN_DELAY`, `MAX_RETRIES`, …) and the internal container paths live in `.env.example`.
 
@@ -127,7 +130,11 @@ Once saved, a **Log in with SSO** button appears on the login page, and the firs
 
 - **Polite by design:** 3–6 s between every AO3 request, with `Retry-After`/backoff on 429s. Large searches are intentionally slow — that's the point.
 - **Public works only** — restricted works are skipped.
-- **Single process:** the rate limiter, download queue and running searches live in one process, so never run uvicorn with `--workers N`. They are in-memory; a restart mid-job loses them, but files persist and dedup makes re-running cheap.
+- **Single process:** the rate limiter, download queue and running searches live in one process, so never run uvicorn with `--workers N`. They are in-memory; a restart loses them, but files persist and dedup makes re-running cheap.
+- **When AO3 is down:** a story that gets no answer stays in the queue and is tried again after 5, 10, 20, 40, 80 and 160 minutes, then every third hour. After three tries in a row without an answer the whole queue waits, with one request at a time to check. A story that has waited 24 hours without an answer is marked as failed. A story you add in the meantime is tried once right away, unless AO3 has asked for a longer wait.
+- **Damaged files:** a download is checked before it is saved, so an empty or truncated e-book is reported as an error rather than recorded as done.
+- **Logs:** `docker compose logs ficfetch` has everything the activity log shows — search terms and titles included — plus error details, sign-ins and account changes. Set `LOG_LEVEL=WARNING` to keep only problems. Docker rotates it at 3 × 10 MB.
+- **`metadata.json` is backed up** to `metadata.json.bak` on every change. If it is ever damaged, it is restored from there and the damaged copy kept as `metadata.json.corrupt-<time>`.
 - **Slow AO3, long searches:** a search runs as a background job, so it survives AO3 taking minutes (big fandom listings can take 100 s per page) without tripping a browser or reverse-proxy timeout. Closing the tab, or hitting **Cancel**, stops it.
 - **File ownership:** the container starts as root only to apply `PUID`/`PGID`, then drops to an unprivileged user via `gosu`. To skip that, set `user: "1000:1000"` in compose.
 - **Tailwind via CDN:** the UI needs internet at page load; vendor a built CSS file into `app/static/` for fully offline use.
@@ -138,10 +145,11 @@ Behind the same session cookie as the UI:
 
 - `POST /api/search` — starts a search job (`202 {search_id}`); `GET /api/search/{id}` returns its status and result; `POST /api/search/{id}/cancel` stops it
 - `POST /api/tag-search` — starts a lookup of canonical AO3 tags for the tag picker; same job id, result and cancel endpoints as a search
-- `POST /api/download`
+- `POST /api/download` — adds stories to the queue (`{queued}`: how many were new)
+- `GET /api/queue` — the queue; `POST /api/queue/{item_id}/remove` and `/retry` change one story, `POST /api/queue/batch/{batch_id}/remove` the rest of a batch, `POST /api/queue/retry-failed` and `/clear` all failed or finished ones
 - `GET /api/downloads`, `GET`/`DELETE /api/downloads/{category}/{filename}`
 - `GET /api/cover-preview/{style}` — sample cover JPEG for the Preferences gallery
-- `GET /api/events` — SSE stream (log, progress, item_done, job_done, search_progress, search_done)
+- `GET /api/events` — SSE stream (snapshot, log, queue, search_progress, search_done)
 
 ## Respect creators
 

@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from . import auth, db, oidc
 from .config import Settings
+from .logsetup import describe_error, logger
 from .oidc import OidcError, load_oidc_config
 
 router = APIRouter()
@@ -73,12 +74,24 @@ async def login_submit(
         return _render_login(request, status=429, error="Too many attempts. Try again later.")
 
     user = db.get_user_by_username(settings.db_path, username)
-    if user is None or not auth.verify_password(password, user.password_hash):
-        auth.record_login_failure(settings, username, client_ip)
+    # Always verified, also for unknown names: skipping it would make those answer
+    # a quarter of a second sooner, telling anyone which accounts exist.
+    password_ok = auth.verify_password(password, user.password_hash if user else None)
+    if user is None or not password_ok:
+        failures = auth.record_login_failure(settings, username, client_ip)
+        # An unknown name is not logged: people type their password there by mistake.
+        who = f"account {user.username!r}" if user else "an unknown account"
+        logger.warning("Failed login for %s from %s.", who, client_ip)
+        if failures == settings.login_max_attempts:
+            logger.warning(
+                "Login for %s from %s locked for up to %d s after %d failures.",
+                who, client_ip, settings.login_lockout_seconds, failures,
+            )
         return _render_login(request, status=401, error="Incorrect username or password.")
 
     auth.clear_login_failures(username, client_ip)
     db.touch_login(settings.db_path, user.id, datetime.now(timezone.utc).isoformat())
+    logger.info("%r signed in from %s.", user.username, client_ip)
 
     response = RedirectResponse(auth.safe_next(next), status_code=303)
     auth.issue_session(settings.db_path, user, response, settings, request)
@@ -92,6 +105,12 @@ async def logout(request: Request) -> Response:
     response = RedirectResponse("/login?ok=logged_out", status_code=303)
     auth.clear_session_cookie(response, settings, request)
     return _no_store(response)
+
+
+def _log_oidc_failure(exc: OidcError) -> None:
+    # The page shows a safe summary; the underlying cause belongs in the log.
+    cause = f" ({describe_error(exc.__cause__)})" if exc.__cause__ else ""
+    logger.warning("SSO login failed: %s%s", exc, cause)
 
 
 def _oidc_error(request: Request, message: str) -> Response:
@@ -115,6 +134,7 @@ async def oidc_login(request: Request) -> Response:
         async with httpx.AsyncClient(timeout=15) as client:
             meta = await oidc.discover(cfg.issuer, client)
     except OidcError as exc:
+        _log_oidc_failure(exc)
         return _oidc_error(request, str(exc))
 
     state = secrets.token_urlsafe(32)
@@ -172,10 +192,12 @@ async def oidc_callback(request: Request) -> Response:
             tokens = await oidc.exchange_code(cfg, meta, params["code"], row.redirect_uri, row.code_verifier, client)
             claims = await oidc.validate_id_token(tokens["id_token"], cfg, meta, row.nonce, client)
     except OidcError as exc:
+        _log_oidc_failure(exc)
         return _oidc_error(request, str(exc))
 
     user = _provision_user(settings.db_path, claims)
     db.touch_login(settings.db_path, user.id, datetime.now(timezone.utc).isoformat())
+    logger.info("%r signed in with SSO.", user.username)
     response = RedirectResponse(auth.safe_next(row.next_path), status_code=303)
     auth.issue_session(settings.db_path, user, response, settings, request)
     return _no_store(response)

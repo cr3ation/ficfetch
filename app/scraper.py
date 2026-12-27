@@ -9,7 +9,7 @@ from .ao3_client import AO3Client, AO3Error, RestrictedWorkError
 from .config import Settings
 from .events import EventBus
 from .models import SearchRequest, SearchResponse, TagHit, TagLookup, Work
-from .utils import encode_tag, parse_work_ref
+from .utils import ebook_problem, encode_tag, parse_work_ref
 
 WORKS_PER_PAGE = 20
 # A listing that redirects more often than this in a row is a loop, not a rename.
@@ -327,76 +327,86 @@ async def search(
     works: list[Work] = []
     seen_ids: set[str] = set()
     page = 1
-    while page <= settings.max_pages and len(works) < max_results:
-        request_params = {**params, "page": page, "view_adult": "true"}
-        # AO3 redirects non-canonical tags (e.g. "Hermione" -> "Hermione
-        # Granger") with a Location that carries no query string at all,
-        # silently dropping page/sort/filters. Redirects are therefore not
-        # followed: following one would download the whole unfiltered page
-        # just to throw it away — on a big fandom a 100 s AO3 request.
-        # Point base at the real destination and redo the request instead.
-        original_base = base
-        for _ in range(MAX_LISTING_REDIRECTS + 1):
-            resp = await client.get(base, params=request_params, follow_redirects=False)
-            if not resp.is_redirect:
-                break
-            target = urllib.parse.urljoin(base, resp.headers["location"]).split("?", 1)[0]
-            if not target.endswith("/works"):
-                # Leads off the works lists: a non-canonical tag with no
-                # canonical synonym only has an info page (AO3: "not a common
-                # tag yet"), which can't be sorted or filtered. Don't fetch it.
-                break
-            base = target
-            new_label = urllib.parse.unquote(urllib.parse.urlparse(base).path)
-            bus.log("info", f"'{query}' redirected to {new_label} — retrying with your search parameters attached.")
-        else:
-            raise AO3Error(f"Too many redirects fetching {original_base}")
-        if base != original_base:
-            _listing_redirects[original_base] = base
-
-        if resp.status_code == 404 or resp.is_redirect:
-            if page > 1 or req.search_type == "keyword":
-                break
-            if req.search_type == "author":
-                return SearchResponse(works=[], message=f"User '{query}' not found on AO3.")
-            # A tag search means "the works AO3 files under this tag". When there
-            # is no such list, say so instead of guessing with a general search
-            # (a different, much broader result) — and offer tags that do work.
-            if resp.status_code == 404:
-                message = f"AO3 has no tag called '{tag}'."
+    try:
+        while page <= settings.max_pages and len(works) < max_results:
+            request_params = {**params, "page": page, "view_adult": "true"}
+            # AO3 redirects non-canonical tags (e.g. "Hermione" -> "Hermione
+            # Granger") with a Location that carries no query string at all,
+            # silently dropping page/sort/filters. Redirects are therefore not
+            # followed: following one would download the whole unfiltered page
+            # just to throw it away — on a big fandom a 100 s AO3 request.
+            # Point base at the real destination and redo the request instead.
+            original_base = base
+            for _ in range(MAX_LISTING_REDIRECTS + 1):
+                resp = await client.get(base, params=request_params, follow_redirects=False)
+                if not resp.is_redirect:
+                    break
+                target = urllib.parse.urljoin(base, resp.headers["location"]).split("?", 1)[0]
+                if not target.endswith("/works"):
+                    # Leads off the works lists: a non-canonical tag with no
+                    # canonical synonym only has an info page (AO3: "not a common
+                    # tag yet"), which can't be sorted or filtered. Don't fetch it.
+                    break
+                base = target
+                new_label = urllib.parse.unquote(urllib.parse.urlparse(base).path)
+                bus.log("info", f"'{query}' redirected to {new_label} — retrying with your search parameters attached.")
             else:
-                name = urllib.parse.unquote(urllib.parse.urlparse(target).path.rsplit("/", 1)[-1])
-                message = f"'{name}' exists on AO3 but isn't a common tag yet, so AO3 can't list or filter its works."
-            return SearchResponse(
-                works=[],
-                message=message,
-                tag_unavailable=True,
-                tag_lookup=await _tag_lookup_or_none(client, settings, bus, tag),
-            )
+                raise AO3Error(f"Too many redirects fetching {original_base}")
+            if base != original_base:
+                _listing_redirects[original_base] = base
 
-        if resp.status_code != 200:
-            raise AO3Error(f"Unexpected status {resp.status_code} fetching {resp.url}")
+            if resp.status_code == 404 or resp.is_redirect:
+                if page > 1 or req.search_type == "keyword":
+                    break
+                if req.search_type == "author":
+                    return SearchResponse(works=[], message=f"User '{query}' not found on AO3.")
+                # A tag search means "the works AO3 files under this tag". When there
+                # is no such list, say so instead of guessing with a general search
+                # (a different, much broader result) — and offer tags that do work.
+                if resp.status_code == 404:
+                    message = f"AO3 has no tag called '{tag}'."
+                else:
+                    name = urllib.parse.unquote(urllib.parse.urlparse(target).path.rsplit("/", 1)[-1])
+                    message = f"'{name}' exists on AO3 but isn't a common tag yet, so AO3 can't list or filter its works."
+                return SearchResponse(
+                    works=[],
+                    message=message,
+                    tag_unavailable=True,
+                    tag_lookup=await _tag_lookup_or_none(client, settings, bus, tag),
+                )
 
-        page_works = parse_blurbs(resp.text)
-        if not page_works:
-            if page == 1:
-                bus.log("info", f"No works found for '{query}'.")
-            break
+            if resp.status_code != 200:
+                raise AO3Error(f"Unexpected status {resp.status_code} fetching {resp.url}")
 
-        # AO3's search index can shift slightly between paginated requests,
-        # occasionally repeating a work across two "pages" — guard against
-        # that (and any other future source of overlap) structurally rather
-        # than trusting each page to be disjoint from the last.
-        new_works = [w for w in page_works if w.work_id not in seen_ids]
-        seen_ids.update(w.work_id for w in new_works)
-        works.extend(new_works)
-        found = min(len(works), max_results)
-        bus.log("info", f"Page {page}: found {len(page_works)} works ({found} total).")
-        bus.publish("search_progress", {"current": found, "total": max_results})
+            page_works = parse_blurbs(resp.text)
+            if not page_works:
+                if page == 1:
+                    bus.log("info", f"No works found for '{query}'.")
+                break
 
-        if not has_next_page(resp.text):
-            break
-        page += 1
+            # AO3's search index can shift slightly between paginated requests,
+            # occasionally repeating a work across two "pages" — guard against
+            # that (and any other future source of overlap) structurally rather
+            # than trusting each page to be disjoint from the last.
+            new_works = [w for w in page_works if w.work_id not in seen_ids]
+            seen_ids.update(w.work_id for w in new_works)
+            works.extend(new_works)
+            found = min(len(works), max_results)
+            bus.log("info", f"Page {page}: found {len(page_works)} works ({found} total).")
+            bus.publish("search_progress", {"current": found, "total": max_results})
+
+            if not has_next_page(resp.text):
+                break
+            page += 1
+    except AO3Error as exc:
+        if not works:
+            raise
+        # Minutes of polite paging went into these; don't throw them away.
+        bus.log("warning", f"Search stopped at page {page}: {exc}")
+        return SearchResponse(
+            works=works[:max_results],
+            message=f"AO3 stopped answering at page {page} — showing the works found so far.",
+        )
 
     truncated = len(works) > max_results or (len(works) == max_results and page <= settings.max_pages)
     return SearchResponse(works=works[:max_results], truncated=truncated)
@@ -428,18 +438,23 @@ async def download_work(
     settings: Settings,
     work: Work,
     fmt: str,
+    *,
+    retries: int | None = None,
 ) -> bytes:
     """Fetch the e-book bytes for a work using AO3's built-in download endpoints.
 
     Tries the constructed /downloads/{id}/w.{ext} URL first (the slug segment is
-    cosmetic); falls back to parsing the real link from the work page.
+    cosmetic); falls back to parsing the real link from the work page — also
+    when the first try delivered a damaged file, which makes it a second chance.
     """
     direct = f"{settings.base_url}/downloads/{work.work_id}/w.{fmt}"
-    resp = await client.get(direct)
-    if _is_ebook_response(resp, fmt):
+    resp = await client.get(direct, retries=retries)
+    if _is_ebook_response(resp, fmt) and not ebook_problem(resp.content, fmt):
         return resp.content
 
-    page = await client.get(f"{settings.base_url}/works/{work.work_id}", params={"view_adult": "true"})
+    page = await client.get(
+        f"{settings.base_url}/works/{work.work_id}", params={"view_adult": "true"}, retries=retries
+    )
     if looks_like_login(page):
         raise RestrictedWorkError(f"Work {work.work_id} is restricted (requires AO3 login).")
     if page.status_code == 404:
@@ -452,7 +467,10 @@ async def download_work(
         raise AO3Error(f"No {fmt.upper()} download link found for work {work.work_id}.")
 
     url = urllib.parse.urljoin(settings.base_url, href)
-    resp = await client.get(url)
+    resp = await client.get(url, retries=retries)
     if not _is_ebook_response(resp, fmt):
         raise AO3Error(f"Download failed for work {work.work_id} (status {resp.status_code}).")
+    problem = ebook_problem(resp.content, fmt)
+    if problem:
+        raise AO3Error(f"AO3 delivered a damaged {fmt.upper()} for work {work.work_id}: {problem}.")
     return resp.content

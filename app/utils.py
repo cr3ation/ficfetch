@@ -22,12 +22,20 @@ _TAG_SUBSTITUTIONS = [
 ]
 
 
+# Filesystems cap a name at 255 *bytes*, and one CJK character takes three. The
+# rest of the budget is for what gets appended: " [work id]", ".epub", ".part".
+MAX_FILENAME_BYTES = 225
+
+
 def sanitize_filename(name: str, fallback: str = "untitled", max_length: int = 150) -> str:
     name = _UNSAFE_CHARS.sub("_", name)
     name = re.sub(r"\s+", " ", name).strip()
     name = name.strip(". ")
     if len(name) > max_length:
         name = name[:max_length].rstrip(". ")
+    if len(name.encode("utf-8")) > MAX_FILENAME_BYTES:
+        # "ignore" drops the character the cut may have split.
+        name = name.encode("utf-8")[:MAX_FILENAME_BYTES].decode("utf-8", "ignore").rstrip(". ")
     return name or fallback
 
 
@@ -74,16 +82,61 @@ def safe_child(base: Path, *parts: str) -> Path | None:
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
-    """Write via a .part file + os.replace so a crash never leaves a truncated file."""
+    """Write via a .part file + os.replace so a crash never leaves a truncated file.
+
+    The fsync matters on a power cut: without it the rename can reach the disk
+    before the contents do, leaving an empty file under the final name.
+    """
     tmp = path.with_name(path.name + ".part")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)  # a full disk doesn't need our leftovers
+        except OSError:
+            pass
+        raise
 
 
 def atomic_write_text(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".part")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def ebook_problem(data: bytes, fmt: str) -> str | None:
+    """Why `data` can't be a complete e-book in `fmt`, or None if it looks sound.
+
+    Checked before saving, because a saved work is never fetched again.
+    """
+    if not data:
+        return "the file is empty"
+    if fmt == "epub":
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                damaged = archive.testzip()
+                if damaged:
+                    return f"{damaged} inside the EPUB is damaged"
+                container = archive.read("META-INF/container.xml").decode("utf-8", "replace")
+                match = re.search(r'full-path="([^"]+)"', container)
+                if not match:
+                    return "the EPUB names no package file"
+                archive.getinfo(match.group(1))
+        except Exception as exc:  # zipfile and zlib raise many types for bad input
+            return f"not a readable EPUB ({exc})"
+    elif fmt == "pdf":
+        if b"%PDF-" not in data[:1024]:
+            return "not a PDF"
+    elif fmt in ("mobi", "azw3"):
+        # Both are Palm databases with this type/creator signature.
+        if data[60:68] != b"BOOKMOBI":
+            return f"not a {fmt.upper()} file"
+    elif fmt == "html":
+        if b"<html" not in data[:4096].lower():
+            return "not an HTML page"
+    return None
 
 
 def _read_opf(data: bytes) -> tuple[str, str]:

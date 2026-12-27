@@ -18,7 +18,7 @@ services:
       AO3_MAX_DELAY: "${AO3_MAX_DELAY:-6}"
       MAX_RETRIES: "${MAX_RETRIES:-5}"
       RETRY_BACKOFF_BASE: "${RETRY_BACKOFF_BASE:-30}"
-      RETRY_BACKOFF_CAP: "${RETRY_BACKOFF_CAP:-600}"
+      RETRY_BACKOFF_CAP: "${RETRY_BACKOFF_CAP:-120}"
       RETRY_AFTER_CAP: "${RETRY_AFTER_CAP:-1800}"
       REQUEST_TIMEOUT: "${REQUEST_TIMEOUT:-120}"
       MAX_RESULTS_CAP: "${MAX_RESULTS_CAP:-500}"
@@ -26,6 +26,7 @@ services:
       EPUB_TAG: "${EPUB_TAG:-Fanfiction}"
       FLAT_DOWNLOADS: "${FLAT_DOWNLOADS:-true}"
       COVER_GENERATION_ENABLED: "${COVER_GENERATION_ENABLED:-true}"
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
       # Accounts & sessions. ADMIN_* are used only to seed the first account.
       ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
@@ -37,6 +38,12 @@ services:
       # proxy in another container is ignored and OIDC redirect URIs come out http://.
       FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1}"
     restart: unless-stopped
+    # Docker keeps logs forever by default.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
       interval: 30s

@@ -50,9 +50,9 @@ def hash_password(password: str) -> str:
 
 def verify_password(password: str, password_hash: str | None) -> bool:
     if not password_hash:
-        # OIDC accounts have no local password and must never be reachable by one.
-        bcrypt.checkpw(password.encode("utf-8"), _DUMMY_HASH)
-        return False
+        # An unknown user, or an OIDC account, which must never be reachable by a
+        # password. Do the same work anyway; nobody knows the dummy's password.
+        password_hash = _DUMMY_HASH.decode("ascii")
     try:
         return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("ascii"))
     except ValueError:
@@ -182,12 +182,14 @@ def login_allowed(settings: Settings, username: str, client_ip: str) -> bool:
     return len([t for t in attempts if t > cutoff]) < settings.login_max_attempts
 
 
-def record_login_failure(settings: Settings, username: str, client_ip: str) -> None:
+def record_login_failure(settings: Settings, username: str, client_ip: str) -> int:
+    """Returns the number of recent failures, this one included."""
     key = _throttle_key(username, client_ip)
     cutoff = time.monotonic() - settings.login_lockout_seconds
     attempts = [t for t in _failures.get(key, []) if t > cutoff]
     attempts.append(time.monotonic())
     _failures[key] = attempts
+    return len(attempts)
 
 
 def clear_login_failures(username: str, client_ip: str) -> None:

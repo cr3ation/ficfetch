@@ -15,8 +15,9 @@ from dataclasses import dataclass, field
 from . import scraper
 from .ao3_client import AO3Client, AO3Error
 from .config import Settings
-from .downloader import downloaded_formats
 from .events import EventBus, current_search_id
+from .logsetup import describe_error
+from .metadata import downloaded_formats
 from .models import SearchRequest, SearchResponse, TagLookup
 
 # Finished jobs stay fetchable this long — enough for an SSE reconnect to
@@ -114,8 +115,8 @@ class SearchManager:
             self._bus.log("error", f"{label} failed: {exc}")
         except Exception as exc:  # a crash must still end the job, or the browser waits forever
             job.status = "error"
-            job.error = f"Unexpected error: {exc}"
-            self._bus.log("error", f"{label} crashed: {exc}")
+            job.error = f"Unexpected error: {describe_error(exc)}"
+            self._bus.log("error", f"{label} crashed: {describe_error(exc)}", exc_info=True)
         finally:
             job.finished_at = time.monotonic()
             self._bus.publish("search_done", {"status": job.status})
@@ -125,7 +126,7 @@ class SearchManager:
         query = req.query
         self._bus.log("info", f"Searching {req.search_type} '{query}' (max {max_results} works)...")
         response = await scraper.search(self._client, settings, self._bus, req, max_results)
-        known = downloaded_formats(settings)
+        known = downloaded_formats(settings.config_dir)
         downloaded = {w.work_id: known[w.work_id] for w in response.works if w.work_id in known}
         response.downloaded = downloaded
         if response.tag_unavailable:

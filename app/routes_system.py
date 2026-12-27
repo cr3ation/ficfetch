@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from . import auth, db, grimmory, oidc
 from .config import Settings
+from .logsetup import logger
 
 router = APIRouter(prefix="/system")
 
@@ -113,6 +114,7 @@ async def create_account(
         password_hash=auth.hash_password(password),
         role=role,
     )
+    logger.info("%r created account %r (%s).", request.state.user.username, username, role)
     return _back("accounts", ok="created")
 
 
@@ -133,6 +135,7 @@ async def set_account_password(
     db.set_password_hash(settings.db_path, user.id, auth.hash_password(password))
     # A password change should end any session that predates it.
     db.delete_sessions_for_user(settings.db_path, user.id)
+    logger.info("%r changed the password of %r.", request.state.user.username, user.username)
     return _back("accounts", ok="password_set")
 
 
@@ -155,6 +158,7 @@ async def set_account_role(
     db.set_role(settings.db_path, user.id, role)
     # Revoke, so a demoted admin loses access now rather than when the cookie expires.
     db.delete_sessions_for_user(settings.db_path, user.id)
+    logger.info("%r made %r %s.", request.state.user.username, user.username, role)
     return _back("accounts", ok="role_set")
 
 
@@ -171,6 +175,7 @@ async def delete_account(request: Request, user_id: int, csrf_token: str = Form(
         return _back("accounts", err="last_admin")
 
     db.delete_user(settings.db_path, user.id)  # sessions cascade
+    logger.info("%r deleted account %r.", request.state.user.username, user.username)
     if user.id == request.state.user.id:
         return RedirectResponse("/login?ok=logged_out", status_code=303)
     return _back("accounts", ok="deleted")
@@ -245,6 +250,7 @@ async def save_settings(
 
     db.set_settings(settings.db_path, values, datetime.now(timezone.utc).isoformat())
     oidc.invalidate_discovery_cache()
+    logger.info("%r saved the SSO settings.", request.state.user.username)
     return _back("settings", ok="settings_saved")
 
 
@@ -281,6 +287,7 @@ async def save_library(
     # a disabled field submits nothing.
     if enabled != "true":
         db.set_settings(settings.db_path, {"grimmory.enabled": "false"}, now)
+        logger.info("%r saved the library integration (Grimmory off).", request.state.user.username)
         return _back("library", ok="library_saved")
 
     if genres not in grimmory.GENRE_MODES:
@@ -296,4 +303,5 @@ async def save_library(
         },
         now,
     )
+    logger.info("%r saved the library integration (Grimmory on).", request.state.user.username)
     return _back("library", ok="library_saved")
