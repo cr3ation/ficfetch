@@ -2,6 +2,7 @@
 import asyncio
 import json
 import shutil
+import stat
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,22 +17,16 @@ from .ao3_client import AO3Client
 from .auth import AuthMiddleware
 from .bootstrap import apply_password_reset, seed_admin
 from .config import Settings
-from .downloader import (
-    METADATA_FILE,
-    DownloadManager,
-    downloaded_formats,
-    load_metadata,
-    remove_metadata_entry,
-)
+from .downloader import ROOT_CATEGORY, DownloadManager
 from .events import EventBus
-from .models import EnqueueRequest, SearchRequest, TagSearchRequest
+from .logsetup import configure_logging, describe_error, logger
+from .metadata import METADATA_FILE, downloads, load_metadata_or_empty, remove_metadata_entry
+from .models import EnqueueRequest, QueueItem, SearchRequest, TagSearchRequest
 from .searches import DuplicateSearchError, SearchManager
 from .utils import safe_child
 
 APP_DIR = Path(__file__).parent
 SSE_KEEPALIVE_SECONDS = 15
-# Pseudo-category addressing files directly in the downloads root (flat mode).
-ROOT_CATEGORY = "_root"
 
 
 def _migrate_metadata(settings: Settings, bus: EventBus) -> None:
@@ -63,6 +58,7 @@ def _migrate_metadata(settings: Settings, bus: EventBus) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = Settings.from_env()
+    configure_logging(settings.log_level)
     bus = EventBus()
     client = AO3Client(settings, bus)
     manager = DownloadManager(client, settings, bus)
@@ -88,7 +84,9 @@ async def lifespan(app: FastAPI):
     app.state.manager = manager
     app.state.searches = searches
     app.state.templates = Jinja2Templates(directory=APP_DIR / "templates")
+    logger.info("FicFetch started: downloads in %s, state in %s.", settings.downloads_dir, settings.config_dir)
     yield
+    logger.info("FicFetch is shutting down.")
     await searches.stop()
     await manager.stop()
     await client.close()
@@ -189,10 +187,15 @@ async def api_download(req: EnqueueRequest, request: Request) -> dict:
     manager: DownloadManager = request.app.state.manager
     # Cover style is a per-user preference, sourced server-side rather than
     # trusted from the request body.
-    job = manager.enqueue(
-        req.works, req.format, req.category.strip(), request.state.user.cover_style
+    items = manager.enqueue(
+        req.works,
+        req.format,
+        req.category.strip(),
+        request.state.user.cover_style,
+        user_id=request.state.user.id,
+        username=request.state.user.username,
     )
-    return {"job_id": job.job_id, "queued": len(job.items)}
+    return {"queued": len(items)}
 
 
 @app.get("/api/cover-preview/{style}")
@@ -207,19 +210,61 @@ async def api_cover_preview(style: str) -> Response:
     )
 
 
-@app.get("/api/jobs")
-async def api_jobs(request: Request) -> dict:
+@app.get("/api/queue")
+async def api_queue(request: Request) -> dict:
     manager: DownloadManager = request.app.state.manager
     return manager.snapshot()
 
 
-@app.get("/api/jobs/{job_id}")
-async def api_job_detail(job_id: str, request: Request) -> dict:
+def _mine(request: Request, items: list[QueueItem]) -> list[QueueItem]:
+    """Those the user may change: their own, or anyone's for an admin."""
+    user = request.state.user
+    return [i for i in items if user.is_admin or i.batch.user_id == user.id]
+
+
+def _my_item(request: Request, item_id: int) -> list[QueueItem]:
+    item = request.app.state.manager.get(item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="That story is no longer in the queue.")
+    if not _mine(request, [item]):
+        raise HTTPException(status_code=403, detail="Only the one who added a story can change it.")
+    return [item]
+
+
+# Fixed paths first: they would otherwise be taken for an item id.
+@app.post("/api/queue/retry-failed")
+async def api_queue_retry_failed(request: Request) -> dict:
     manager: DownloadManager = request.app.state.manager
-    job = manager.get_job(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found (jobs do not survive restarts).")
-    return job.detail()
+    return {"queued": len(manager.retry(_mine(request, manager.failed())))}
+
+
+@app.post("/api/queue/clear")
+async def api_queue_clear(request: Request) -> dict:
+    """Clear away the stories that are done. Files stay where they are."""
+    manager: DownloadManager = request.app.state.manager
+    items = _mine(request, manager.ended())
+    manager.remove(items)
+    return {"removed": len(items)}
+
+
+@app.post("/api/queue/batch/{batch_id}/remove")
+async def api_queue_remove_batch(batch_id: str, request: Request) -> dict:
+    """Take what is left of a batch off the queue."""
+    manager: DownloadManager = request.app.state.manager
+    items = [i for i in _mine(request, manager.batch(batch_id)) if i.waiting]
+    manager.remove(items)
+    return {"removed": len(items)}
+
+
+@app.post("/api/queue/{item_id}/remove")
+async def api_queue_remove(item_id: int, request: Request) -> dict:
+    request.app.state.manager.remove(_my_item(request, item_id))
+    return {"removed": 1}
+
+
+@app.post("/api/queue/{item_id}/retry")
+async def api_queue_retry(item_id: int, request: Request) -> dict:
+    return {"queued": len(request.app.state.manager.retry(_my_item(request, item_id)))}
 
 
 def _category_listing(folder: Path, meta_folder: Path, name: str) -> dict:
@@ -228,21 +273,28 @@ def _category_listing(folder: Path, meta_folder: Path, name: str) -> dict:
     Driven by metadata rather than the filesystem: Calibre's automatic adding
     removes each file once imported, so a file-only listing would go blank.
     """
-    meta = load_metadata(meta_folder)
-    by_filename = {entry.get("filename"): (wid, entry) for wid, entry in meta.items()}
+    meta = load_metadata_or_empty(meta_folder)
+    recorded = downloads(meta)
+    by_filename = {entry.get("filename"): (wid, entry) for wid, entry in recorded}
 
     files = []
     on_disk: set[str] = set()
     if folder.exists():
         for f in sorted(folder.iterdir()):
-            if not f.is_file() or f.name == METADATA_FILE or f.name.endswith(".part") or f.name.startswith("."):
+            if f.name == METADATA_FILE or f.name.endswith(".part") or f.name.startswith("."):
+                continue
+            try:
+                info = f.stat()
+            except OSError:  # Calibre took it since the folder was read
+                continue
+            if not stat.S_ISREG(info.st_mode):
                 continue
             on_disk.add(f.name)
             work_id, entry = by_filename.get(f.name, (None, None))
             files.append(
                 {
                     "filename": f.name,
-                    "size": f.stat().st_size,
+                    "size": info.st_size,
                     "work_id": work_id,
                     "entry": entry,
                     "present": True,
@@ -250,7 +302,7 @@ def _category_listing(folder: Path, meta_folder: Path, name: str) -> dict:
             )
 
     # Recorded downloads whose file is gone — imported by Calibre, or removed.
-    for work_id, entry in meta.items():
+    for work_id, entry in recorded:
         filename = entry.get("filename")
         if not filename or filename in on_disk:
             continue
@@ -322,9 +374,12 @@ async def api_delete_file(category: str, filename: str, request: Request) -> dic
     # write cannot interleave with the download worker's on the event loop.
     path, meta_folder = _resolve_library_file(request.app.state.settings, category, filename)
     file_removed = path.is_file()
-    if file_removed:
-        path.unlink()
-    metadata_removed = remove_metadata_entry(meta_folder, filename)
+    try:
+        path.unlink(missing_ok=True)
+        metadata_removed = remove_metadata_entry(meta_folder, filename)
+    except OSError as exc:
+        logger.error("Could not delete %s/%s", category, filename, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Could not delete it ({describe_error(exc)}).")
     if not file_removed and not metadata_removed:
         raise HTTPException(status_code=404, detail="File not found.")
     bus: EventBus = request.app.state.bus
@@ -340,7 +395,7 @@ async def api_events(request: Request) -> StreamingResponse:
     async def stream():
         q = bus.subscribe()
         try:
-            snapshot = json.dumps(manager.snapshot(), ensure_ascii=False)
+            snapshot = json.dumps({**manager.snapshot(), "log": bus.recent_log()}, ensure_ascii=False)
             yield f"event: snapshot\ndata: {snapshot}\n\n"
             while True:
                 try:

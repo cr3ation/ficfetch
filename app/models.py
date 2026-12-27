@@ -1,4 +1,4 @@
-"""Pydantic models and in-memory job structures."""
+"""Pydantic models and in-memory queue structures."""
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -14,7 +14,7 @@ SortColumn = Literal["revised_at", "kudos_count", "hits", "bookmarks_count", "wo
 
 
 class Work(BaseModel):
-    work_id: str
+    work_id: str = Field(pattern=r"^[0-9]{1,15}$")  # ends up in AO3 URLs and filenames
     title: str
     authors: list[str] = Field(default_factory=lambda: ["Anonymous"])
     word_count: int | None = None
@@ -155,52 +155,71 @@ class GrimmoryConfig:
 
 
 @dataclass
-class JobItem:
+class Batch:
+    """The stories added by one press of the download button — often just one."""
+
+    batch_id: str
+    label: str  # the category: what was searched for
+    format: str
+    cover_style: str = "hybrid"
+    user_id: int | None = None  # who added it, and may change it
+    username: str | None = None
+    total: int = 0
+
+
+@dataclass(eq=False)  # compared by identity
+class QueueItem:
+    """One story in the download queue."""
+
+    item_id: int  # also the order they were added in
+    batch: Batch
     work: Work
+    priority: bool = False  # goes before the rest of a big batch
     status: ItemStatus = ItemStatus.queued
     message: str = ""
     filename: str = ""
+    category: str = ""  # where the library finds the file, see downloader.ROOT_CATEGORY
+    size: int | None = None
+    added_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    tried_at: datetime | None = None  # last time AO3 didn't answer for it
+    ended_at: datetime | None = None
+    # Scheduling while AO3 doesn't answer. Monotonic seconds; 0 = not set.
+    tries: int = 0
+    last_tried: float = 0.0
+    not_before: float = 0.0
+    give_up_at: float = 0.0
 
+    @property
+    def waiting(self) -> bool:
+        return self.status is ItemStatus.queued
 
-@dataclass
-class Job:
-    job_id: str
-    category: str
-    format: str
-    items: list[JobItem]
-    cover_style: str = "hybrid"
-    state: str = "queued"  # queued | running | finished
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    @property
+    def active(self) -> bool:
+        return self.status in (ItemStatus.queued, ItemStatus.downloading)
 
-    def counts(self) -> dict[str, int]:
-        counts = {s.value: 0 for s in ItemStatus}
-        for item in self.items:
-            counts[item.status.value] += 1
-        return counts
+    def to_dict(self, *, present: bool) -> dict:
+        def iso(moment: datetime | None) -> str | None:
+            return moment.isoformat() if moment else None
 
-    def summary(self) -> dict:
         return {
-            "job_id": self.job_id,
-            "state": self.state,
+            "item_id": self.item_id,
+            "batch_id": self.batch.batch_id,
+            "batch_label": self.batch.label,
+            "batch_total": self.batch.total,
+            "user_id": self.batch.user_id,
+            "username": self.batch.username,
+            "priority": self.priority,
+            "work_id": self.work.work_id,
+            "title": self.work.title,
+            "authors": self.work.authors,
+            "format": self.batch.format,
+            "status": self.status.value,
+            "message": self.message,
             "category": self.category,
-            "format": self.format,
-            "cover_style": self.cover_style,
-            "total": len(self.items),
-            "counts": self.counts(),
-            "created_at": self.created_at.isoformat(),
-        }
-
-    def detail(self) -> dict:
-        return {
-            **self.summary(),
-            "items": [
-                {
-                    "work_id": item.work.work_id,
-                    "title": item.work.title,
-                    "status": item.status.value,
-                    "message": item.message,
-                    "filename": item.filename,
-                }
-                for item in self.items
-            ],
+            "filename": self.filename,
+            "size": self.size,
+            "present": present,  # still in the downloads folder, not yet imported by Calibre
+            "added_at": iso(self.added_at),
+            "tried_at": iso(self.tried_at),
+            "ended_at": iso(self.ended_at),
         }

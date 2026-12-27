@@ -33,4 +33,7 @@ EXPOSE 8000
 # Starts as root so the entrypoint can apply PUID/PGID, then drops to appuser
 # via gosu — uvicorn itself never runs as root.
 ENTRYPOINT ["docker-entrypoint.sh"]
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+#
+# The graceful timeout is what lets it stop at all while a browser is open: the
+# /api/events stream never ends by itself, and Docker kills the app after 10 s.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "3"]

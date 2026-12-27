@@ -46,7 +46,7 @@
           <path d="M12 3v12"/><path d="M8 11l4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
         </svg>
         <div class="min-w-0 flex-1">
-          <div id="progress-text" class="text-sm text-slate-200 truncate">Queued…</div>
+          <button id="progress-text" type="button" title="Show the queue" class="block max-w-full text-left text-sm text-slate-200 hover:text-white truncate">Queued…</button>
           <div class="mt-1.5 h-1.5 bg-slate-800 rounded-full overflow-hidden">
             <div id="progress-bar" class="h-full bg-indigo-500 rounded-full transition-all duration-300" style="width: 0%"></div>
           </div>
@@ -54,6 +54,8 @@
         <div class="flex items-center gap-3 shrink-0 text-xs">
           <span id="progress-fraction" class="text-slate-400"></span>
           <span id="progress-counts" class="hidden sm:flex items-center gap-2.5"></span>
+          <button id="dl-cancel" type="button" data-user-id="{{ user.id }}" data-admin="{{ 'true' if user.is_admin else 'false' }}"
+                  class="hidden border border-slate-700 hover:bg-slate-800 disabled:opacity-50 text-slate-300 rounded-md px-2 py-1">Cancel</button>
           <button id="dl-bar-close" type="button" aria-label="Dismiss" class="text-slate-500 hover:text-slate-300 text-lg leading-none px-1">&times;</button>
         </div>
       </div>
@@ -73,6 +75,7 @@
     <nav class="flex items-center justify-between gap-4 border-b border-slate-800">
       <div class="flex gap-1">
         <button data-tab="search" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 border-indigo-500 text-white">Search</button>
+        <button data-tab="queue" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 border-transparent text-slate-400 hover:text-slate-200">Queue<span id="queue-count" class="hidden ml-1.5 text-xs rounded-full px-1.5 py-0.5 bg-indigo-700 text-indigo-100"></span></button>
         <button data-tab="library" class="tab-btn px-4 py-2 text-sm font-medium border-b-2 border-transparent text-slate-400 hover:text-slate-200">Library</button>
       </div>
       <div class="flex items-center gap-1 pb-2">
@@ -327,6 +330,39 @@
             <tbody id="results-body" class="divide-y divide-slate-800/60"></tbody>
           </table>
         </div>
+      </section>
+    </div>
+
+    <!-- ============================== QUEUE TAB ============================== -->
+    <!-- Everything in here is filled in by renderQueue() in app.js. -->
+    <div id="tab-queue" class="hidden space-y-6">
+      <div id="queue-pause" role="status" class="hidden rounded-xl border border-amber-800 bg-amber-950/50 px-5 py-3.5">
+        <div class="text-sm font-semibold text-amber-200">AO3 isn't answering, so the queue is paused</div>
+        <div id="queue-pause-text" class="text-sm text-amber-300 mt-0.5"></div>
+      </div>
+      <p id="queue-empty" class="hidden bg-slate-900 border border-slate-800 rounded-xl px-5 py-8 text-sm text-slate-400 text-center">Nothing in the queue. Pick stories in a search and press Download — they'll show up here.</p>
+      <section id="queue-now-section" class="hidden space-y-2.5">
+        <h2 class="text-sm font-semibold text-slate-200">Now</h2>
+        <ul id="queue-now" class="bg-slate-900 border border-indigo-800 rounded-xl"></ul>
+      </section>
+      <section id="queue-waiting-section" class="hidden space-y-2.5">
+        <h2 class="text-sm font-semibold text-slate-200">Waiting <span id="queue-waiting-note" class="font-normal text-slate-400"></span></h2>
+        <ul id="queue-waiting" class="bg-slate-900 border border-slate-800 rounded-xl divide-y divide-slate-800"></ul>
+      </section>
+      <section id="queue-failed-section" class="hidden space-y-2.5">
+        <div class="flex items-center justify-between gap-3">
+          <h2 class="text-sm font-semibold text-slate-200">Failed <span id="queue-failed-note" class="font-normal text-slate-400"></span></h2>
+          <button id="queue-retry-all" type="button" class="text-sm text-indigo-300 hover:text-indigo-200 disabled:opacity-50">Try all again</button>
+        </div>
+        <ul id="queue-failed" class="bg-slate-900 border border-slate-800 rounded-xl divide-y divide-slate-800"></ul>
+      </section>
+      <section id="queue-done-section" class="hidden space-y-2.5">
+        <div class="flex items-center justify-between gap-3">
+          <h2 class="text-sm font-semibold text-slate-200">Done <span class="font-normal text-slate-400">· last 24 hours</span></h2>
+          <button id="queue-clear" type="button" title="Clears this list only. Your files and library stay as they are."
+                  class="text-sm text-slate-400 hover:text-slate-200 disabled:opacity-50">Clear list</button>
+        </div>
+        <ul id="queue-done" class="bg-slate-900 border border-slate-800 rounded-xl divide-y divide-slate-800"></ul>
       </section>
     </div>
 

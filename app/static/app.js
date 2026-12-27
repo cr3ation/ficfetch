@@ -19,7 +19,15 @@ const state = {
   openPanel: null, // "filters" | "guide" | null
   library: { categories: [], loaded: false },
   activeTab: "search",
-  dlCounts: { done: 0, skipped: 0, error: 0 }, // running tally for the download bar
+  queue: new Map(), // item_id -> story in the download queue, as the server describes it
+  run: { total: 0, done: 0, skipped: 0, error: 0 }, // tally since the queue was last empty
+  pause: null, // {until, give_up_at} while AO3 isn't answering
+  boot: null, // the server's id for this start, to notice a restart
+  openBatches: new Set(), // batches unfolded in the queue tab
+  downloading: false, // whether the download bar considers the queue busy
+  dlBarDismissed: false, // closed by the user; stays so until the queue has been empty
+  enqueuing: false, // a download request is on its way
+  lastLogTs: "", // newest server log line shown, so a reconnect doesn't repeat any
   searchId: null, // id of this tab's running search job, echoed on its SSE events
   searchMax: 0, // that search's max_results, for the bar's final fraction
   staleSearches: new Set(), // ids this tab abandoned — their late events are dropped
@@ -42,6 +50,7 @@ document.querySelectorAll(".tab-btn").forEach((btn) => {
 function switchTab(name) {
   state.activeTab = name;
   $("tab-search").classList.toggle("hidden", name !== "search");
+  $("tab-queue").classList.toggle("hidden", name !== "queue");
   $("tab-library").classList.toggle("hidden", name !== "library");
   document.querySelectorAll(".tab-btn").forEach((b) => {
     const active = b.dataset.tab === name;
@@ -51,6 +60,7 @@ function switchTab(name) {
     b.classList.toggle("text-slate-400", !active);
   });
   if (name === "library") loadLibrary();
+  if (name === "queue") refreshQueue();
 }
 
 // ---------------------------------------------------------------- User menu
@@ -83,14 +93,17 @@ const es = new EventSource("/api/events");
 es.addEventListener("snapshot", (e) => {
   hideBanner();
   const snap = JSON.parse(e.data);
-  if (snap.current) showProgress(snap.current);
+  for (const entry of snap.log || []) if (entry.ts > state.lastLogTs) showServerLog(entry);
+  applyQueueSnapshot(snap);
   // A reconnect may have swallowed our jobs' search_done — ask directly.
   if (state.searchId) finishSearch(state.searchId);
   if (state.picker.lookupId) finishTagLookup(state.picker.lookupId);
 });
 
-es.addEventListener("log", (e) => {
-  const d = JSON.parse(e.data);
+es.addEventListener("log", (e) => showServerLog(JSON.parse(e.data)));
+
+function showServerLog(d) {
+  if (d.ts > state.lastLogTs) state.lastLogTs = d.ts;
   if (d.search_id && state.staleSearches.has(d.search_id)) return;
   appendLog(d);
   // AO3 retry warnings of the picker's lookup show in the picker too — the log is behind it.
@@ -98,9 +111,9 @@ es.addEventListener("log", (e) => {
     state.picker.note = d.message;
     renderPicker();
   }
-});
+}
 
-es.addEventListener("progress", (e) => showProgress(JSON.parse(e.data)));
+es.addEventListener("queue", (e) => applyQueueChange(JSON.parse(e.data)));
 
 es.addEventListener("search_progress", (e) => {
   const d = JSON.parse(e.data);
@@ -112,28 +125,6 @@ es.addEventListener("search_done", (e) => {
   const d = JSON.parse(e.data);
   if (d.search_id === state.searchId) finishSearch(d.search_id);
   else if (d.search_id === state.picker.lookupId) finishTagLookup(d.search_id);
-});
-
-es.addEventListener("item_done", (e) => {
-  const d = JSON.parse(e.data);
-  markRow(d.work_id, d.status, d.message);
-  if (d.status in state.dlCounts) {
-    state.dlCounts[d.status] += 1;
-    renderDlCounts(state.dlCounts.done, state.dlCounts.skipped, state.dlCounts.error);
-  }
-});
-
-es.addEventListener("job_done", (e) => {
-  const d = JSON.parse(e.data);
-  $("progress-text").textContent = "Job complete";
-  $("progress-bar").style.width = "100%";
-  renderDlCounts(d.done, d.skipped, d.errors);
-  $("download-btn").disabled = false;
-  state.library.loaded = false; // stale now — refetch on next Library visit
-  // Leave the final tally up briefly, then retract the bar (the full detail
-  // stays in the activity log below).
-  clearTimeout(state.dlHideTimer);
-  state.dlHideTimer = setTimeout(hideDlBar, DL_BAR_HOLD_MS);
 });
 
 es.onerror = () => {
@@ -472,6 +463,9 @@ function renderResults({ works, message, truncated, downloaded, tag_unavailable,
   state.order = works.map((w) => w.work_id);
   state.selected = new Set(); // nothing pre-selected — downloading is opt-in
   state.statuses = new Map();
+  for (const item of state.queue.values()) {
+    if (isActive(item)) state.statuses.set(item.work_id, { status: item.status, message: item.message });
+  }
   state.sort = { key: null, dir: "desc" };
 
   state.resultsLabel = tag_unavailable
@@ -904,19 +898,7 @@ function renderResultRows() {
     tr.append(tdCheck, tdWork, tdWords, tdKudos, tdHits, tdStatus);
     body.appendChild(tr);
 
-    // Job status wins; otherwise fall back to what the library already holds.
-    const st = state.statuses.get(w.work_id);
-    if (st) {
-      applyStatusBadge(tr, st.status, st.message);
-    } else if (state.downloaded.has(w.work_id)) {
-      const formats = state.downloaded.get(w.work_id);
-      applyBadge(
-        tr,
-        "In library",
-        "bg-slate-800 text-slate-400 border border-slate-700",
-        `Already downloaded as ${formats.join(", ").toUpperCase()} — it will be skipped if selected.`
-      );
-    }
+    paintStatus(tr, w.work_id);
   }
   syncSelectAll(ids);
   updateSelectedCount();
@@ -1005,7 +987,7 @@ $("results-filter-clear").addEventListener("click", () => {
 function updateSelectedCount() {
   const n = state.selected.size;
   $("selected-count").textContent = n;
-  $("download-btn").disabled = n === 0;
+  $("download-btn").disabled = n === 0 || state.enqueuing;
 }
 
 const STATUS_BADGES = {
@@ -1018,8 +1000,35 @@ const STATUS_BADGES = {
 
 function markRow(workId, status, message) {
   state.statuses.set(workId, { status, message });
+  repaintRow(workId);
+}
+
+// Forget a story's queue status, e.g. when it is taken off the queue.
+function unmarkRow(workId) {
+  if (state.statuses.delete(workId)) repaintRow(workId);
+}
+
+function repaintRow(workId) {
   const tr = document.querySelector(`tr[data-work-id="${workId}"]`);
-  if (tr) applyStatusBadge(tr, status, message);
+  if (tr) paintStatus(tr, workId);
+}
+
+// The queue's status wins; otherwise fall back to what the library already holds.
+function paintStatus(tr, workId) {
+  const st = state.statuses.get(workId);
+  if (st) {
+    applyStatusBadge(tr, st.status, st.message);
+  } else if (state.downloaded.has(workId)) {
+    const formats = state.downloaded.get(workId);
+    applyBadge(
+      tr,
+      "In library",
+      "bg-slate-800 text-slate-400 border border-slate-700",
+      `Already downloaded as ${formats.join(", ").toUpperCase()} — it will be skipped if selected.`
+    );
+  } else {
+    tr.querySelector(".status-cell").innerHTML = "";
+  }
 }
 
 function applyStatusBadge(tr, status, message) {
@@ -1043,7 +1052,8 @@ $("download-btn").addEventListener("click", async () => {
   const selected = [...state.selected].map((id) => state.results.get(id)).filter(Boolean);
   if (selected.length === 0) return;
 
-  $("download-btn").disabled = true;
+  state.enqueuing = true;
+  updateSelectedCount();
   try {
     const resp = await fetch("/api/download", {
       method: "POST",
@@ -1054,34 +1064,365 @@ $("download-btn").addEventListener("click", async () => {
         category: state.category || state.lastQuery,
       }),
     });
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({}));
-      appendLog({ level: "error", message: `Enqueue failed: ${err.detail || resp.statusText}` });
-      $("download-btn").disabled = false;
-      return;
+    if (!resp.ok) throw new Error(await errorText(resp));
+    // The queue has them now (its events badge the rows), so free the selection
+    // for the next pick.
+    for (const w of selected) {
+      state.selected.delete(w.work_id);
+      const box = document.querySelector(`tr[data-work-id="${w.work_id}"] .row-check`);
+      if (box) box.checked = false;
     }
-    selected.forEach((w) => markRow(w.work_id, "queued", ""));
-    clearTimeout(state.dlHideTimer);
-    state.dlCounts = { done: 0, skipped: 0, error: 0 };
-    renderDlCounts(0, 0, 0);
-    $("progress-text").textContent = "Queued…";
-    $("progress-fraction").textContent = `0 / ${selected.length}`;
-    $("progress-bar").style.width = "0%";
-    showDlBar();
+    $("select-all").checked = false;
   } catch (err) {
-    appendLog({ level: "error", message: `Enqueue request failed: ${err.message}` });
-    $("download-btn").disabled = false;
+    appendLog({ level: "error", message: `Could not add to the queue: ${err.message}` });
+  } finally {
+    state.enqueuing = false;
+    updateSelectedCount();
   }
 });
 
-function showProgress({ current, total, title }) {
-  showDlBar();
-  clearTimeout(state.dlHideTimer);
-  $("progress-text").textContent = `Downloading: ${title}`;
-  $("progress-fraction").textContent = `${current} / ${total}`;
-  $("progress-bar").style.width = `${Math.round((current / total) * 100)}%`;
-  renderDlCounts(state.dlCounts.done, state.dlCounts.skipped, state.dlCounts.error);
+async function errorText(resp) {
+  const { detail } = await resp.json().catch(() => ({}));
+  // FastAPI's validation errors are a list of objects, not a string.
+  const text = Array.isArray(detail) ? detail.map((d) => d.msg).join("; ") : detail;
+  return text || resp.statusText || `HTTP ${resp.status}`;
 }
+
+// ---------------------------------------------------------------- Download queue
+
+// The server owns the queue. A snapshot replaces what we know — on connecting,
+// so nothing missed while disconnected matters — and "queue" events change it.
+function applyQueueSnapshot({ boot, items, run, pause }) {
+  const before = [...state.queue.values()].filter(isActive);
+  state.queue = new Map(items.map((i) => [i.item_id, i]));
+  if (state.boot && state.boot !== boot && before.length) {
+    // It lives in the server's memory.
+    appendLog({
+      level: "warning",
+      message: `The server restarted, and ${before.length === 1 ? "a story in the queue was" : `${before.length} stories in the queue were`} lost. Add again what you still want.`,
+    });
+  }
+  state.boot = boot;
+  const known = new Set(items.map((i) => i.work_id));
+  for (const item of before) if (!known.has(item.work_id)) unmarkRow(item.work_id);
+  queueChanged({ items, run, pause });
+}
+
+function applyQueueChange({ items, removed, run, pause }) {
+  for (const id of removed) {
+    const item = state.queue.get(id);
+    state.queue.delete(id);
+    if (item) unmarkRow(item.work_id);
+  }
+  for (const item of items) state.queue.set(item.item_id, item);
+  queueChanged({ items, run, pause });
+}
+
+function queueChanged({ items, run, pause }) {
+  Object.assign(state, { run, pause });
+  for (const item of items) {
+    if (state.results.has(item.work_id)) markRow(item.work_id, item.status, item.message);
+    if (item.status === "done") state.library.loaded = false; // stale now — refetch on next visit
+  }
+  updateDlBar();
+  scheduleQueueRender();
+}
+
+// Whether Calibre has imported a file is only known by looking again.
+async function refreshQueue() {
+  renderQueue();
+  try {
+    const resp = await fetch("/api/queue");
+    if (resp.ok) applyQueueSnapshot(await resp.json());
+  } catch {
+    // The events keep it current; this was only for the finer details.
+  }
+}
+
+const isActive = (item) => item.status === "queued" || item.status === "downloading";
+
+function canChange(item) {
+  const { userId, admin } = $("dl-cancel").dataset;
+  return admin === "true" || String(item.user_id) === userId;
+}
+
+async function queueAction(path, btn) {
+  btn.disabled = true;
+  try {
+    const resp = await fetch(`/api/queue/${path}`, { method: "POST" });
+    if (!resp.ok) throw new Error(await errorText(resp));
+  } catch (err) {
+    appendLog({ level: "error", message: `That didn't work: ${err.message}` });
+  }
+  btn.disabled = false; // the row itself changes with the event that follows
+}
+
+function clockTime(iso) {
+  return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+// "14:35", or with the weekday when it isn't today.
+function whenText(iso) {
+  const sameDay = new Date(iso).toDateString() === new Date().toDateString();
+  return sameDay ? clockTime(iso) : `${new Date(iso).toLocaleDateString([], { weekday: "long" })} ${clockTime(iso)}`;
+}
+
+// ---------------- Progress bar
+
+function updateDlBar() {
+  const items = [...state.queue.values()];
+  const current = items.find((i) => i.status === "downloading");
+  const { total, done, skipped, error } = state.run;
+  const handled = done + skipped + error;
+  const busy = items.some(isActive);
+
+  if (busy) {
+    if (!state.downloading) state.dlBarDismissed = false;
+    state.downloading = true;
+    $("progress-text").textContent = state.pause
+      ? `Paused — AO3 isn't answering. Next try ${whenText(state.pause.until)}`
+      : current
+        ? `Downloading: ${current.title}`
+        : "Queued…";
+    $("progress-fraction").textContent = total > 1 ? `${handled} / ${total}` : "";
+    // Half a step for the one under way, so a single story shows some progress too.
+    $("progress-bar").style.width = `${Math.round(((handled + (current ? 0.5 : 0)) / Math.max(total, 1)) * 100)}%`;
+    renderDlCounts(state.run);
+    $("dl-cancel").dataset.item = current ? current.item_id : "";
+    $("dl-cancel").classList.toggle("hidden", !current || !canChange(current));
+    if (!state.dlBarDismissed) showDlBar();
+  } else if (state.downloading) {
+    state.downloading = false;
+    if (handled === 0) return hideDlBar(); // everything was taken off the queue
+    $("progress-text").textContent = error ? "Finished, but not everything could be downloaded" : "Download complete";
+    $("progress-fraction").textContent = total > 1 ? `${handled} / ${total}` : "";
+    $("progress-bar").style.width = "100%";
+    renderDlCounts(state.run);
+    $("dl-cancel").classList.add("hidden");
+    // Leave the tally up briefly, then retract (the queue tab has the details).
+    scheduleBarHide($("dl-bar"), DL_BAR_HOLD_MS, "dlHideTimer", "dlFadeTimer");
+  }
+}
+
+$("progress-text").addEventListener("click", () => switchTab("queue"));
+$("dl-cancel").addEventListener("click", (e) => {
+  const id = e.currentTarget.dataset.item;
+  if (id) queueAction(`${id}/remove`, e.currentTarget);
+});
+
+// ---------------- Queue tab
+
+function scheduleQueueRender() {
+  const count = [...state.queue.values()].filter(isActive).length;
+  $("queue-count").textContent = count;
+  $("queue-count").classList.toggle("hidden", count === 0);
+  if (state.activeTab !== "queue" || state.queueRender) return;
+  state.queueRender = requestAnimationFrame(renderQueue); // many events, one redraw
+}
+
+function renderQueue() {
+  cancelAnimationFrame(state.queueRender);
+  state.queueRender = null;
+  const items = [...state.queue.values()];
+  const by = (...statuses) => items.filter((i) => statuses.includes(i.status));
+  const newestFirst = (a, b) => (b.ended_at || "").localeCompare(a.ended_at || "");
+  // The same order as the server's: single stories before the rest of a batch.
+  const waiting = by("queued").sort((a, b) => b.priority - a.priority || a.item_id - b.item_id);
+  const failed = by("error").sort(newestFirst);
+  const done = by("done", "skipped").sort(newestFirst);
+
+  $("queue-pause").classList.toggle("hidden", !state.pause || !waiting.length);
+  if (state.pause) {
+    $("queue-pause-text").textContent =
+      `Next try ${whenText(state.pause.until)}. Stories that get no answer stay in the queue for up to 24 hours, the first until ${whenText(state.pause.give_up_at)}.`;
+  }
+  $("queue-empty").classList.toggle("hidden", items.length > 0);
+
+  fillQueueList("now", by("downloading").map((item) => storyEntry(item, nowLine(item, waiting), { big: true })));
+  fillQueueList("waiting", waitingEntries(waiting));
+  fillQueueList("failed", failed.map((item) => storyEntry(item, { text: item.message, color: "text-red-300" })));
+  fillQueueList("done", done.map((item) => storyEntry(item, doneLine(item))));
+  $("queue-waiting-note").textContent = `· ${countStories(waiting.length)}`;
+  $("queue-failed-note").textContent = `· ${countStories(failed.length)}`;
+  $("queue-retry-all").classList.toggle("hidden", failed.filter(canChange).length < 2);
+  $("queue-clear").classList.toggle("hidden", !done.some(canChange));
+}
+
+const countStories = (n) => `${n} ${n === 1 ? "story" : "stories"}`;
+
+function waitingEntries(waiting) {
+  const batches = new Map();
+  for (const item of waiting) {
+    // One of a batch that was failed and retried on its own stands on its own.
+    const key = item.priority ? `item-${item.item_id}` : item.batch_id;
+    batches.set(key, [...(batches.get(key) || []), item]);
+  }
+  return [...batches.values()].map((group, i) =>
+    group.length === 1
+      ? storyEntry(group[0], waitingLine(group[0]), { position: i + 1 })
+      : batchEntry(group, i + 1),
+  );
+}
+
+function nowLine(item, waiting) {
+  const left = waiting.filter((i) => i.batch_id === item.batch_id && !i.priority).length;
+  const batch = item.batch_total > 1 && !item.priority;
+  return { text: batch ? `Downloading from AO3 · ${item.batch_total - left} of ${item.batch_total} from “${item.batch_label}”` : "Downloading from AO3" };
+}
+
+function waitingLine(item) {
+  if (item.tried_at) return { text: `No answer ${whenText(item.tried_at)}: ${item.message}`, color: "text-amber-300" };
+  return { text: `Added ${whenText(item.added_at)}${byWhom(item)}` };
+}
+
+function doneLine(item) {
+  if (item.status === "skipped") return { text: `Skipped ${whenText(item.ended_at)}: ${item.message}` };
+  return { text: `Done ${whenText(item.ended_at)}, ${formatBytes(item.size)}${item.present ? "" : " · imported"}` };
+}
+
+// Only worth saying when it was someone else.
+function byWhom(item) {
+  return item.username && String(item.user_id) !== $("dl-cancel").dataset.userId ? ` by ${item.username}` : "";
+}
+
+// Rows are kept between redraws and rebuilt only when they change, so a button
+// never disappears from under the pointer. An entry is {key, sig, build}.
+function fillQueueList(name, entries) {
+  $(`queue-${name}-section`).classList.toggle("hidden", entries.length === 0);
+  const list = $(`queue-${name}`);
+  const old = list.rows || new Map();
+  list.rows = new Map(
+    entries.map(({ key, sig, build }) => {
+      const kept = old.get(key);
+      return [key, kept?.sig === sig ? kept : { sig, el: build() }];
+    }),
+  );
+  const elements = [...list.rows.values()].map((row) => row.el);
+  if (elements.length === list.children.length && elements.every((el, i) => el === list.children[i])) return;
+  const scrolled = [...old].map(([key, row]) => [key, row.el.querySelector(".q-scroll")?.scrollTop]);
+  list.replaceChildren(...elements);
+  for (const [key, top] of scrolled) {
+    const box = top && list.rows.get(key)?.el.querySelector(".q-scroll");
+    if (box) box.scrollTop = top;
+  }
+}
+
+function storyEntry(item, line, { position = null, big = false } = {}) {
+  return {
+    key: item.item_id,
+    sig: JSON.stringify([item, line, position]),
+    build: () => queueRow({ position, title: item.title, authors: item.authors, format: item.format, line, big, buttons: storyButtons(item) }),
+  };
+}
+
+function queueRow({ position, title, authors, format, line, big, buttons }) {
+  const li = document.createElement("li");
+  const row = document.createElement("div");
+  row.className = `flex flex-wrap items-center gap-x-4 gap-y-2 px-5 ${big ? "py-4" : "py-3"}`;
+  if (position) row.appendChild(textSpan(position, "w-5 shrink-0 text-sm text-slate-400"));
+
+  const text = document.createElement("div");
+  text.className = "flex-1 basis-64 min-w-0";
+  const head = document.createElement("div");
+  head.className = "flex flex-wrap items-center gap-x-2 gap-y-0.5";
+  head.appendChild(textSpan(title, `${big ? "text-lg" : "text-sm"} font-semibold text-white break-words min-w-0`));
+  if (authors?.length) head.appendChild(textSpan(`by ${authors.join(", ")}`, "text-sm text-slate-400"));
+  head.appendChild(textSpan(format, "bg-slate-800 text-slate-300 text-[11px] uppercase rounded px-1.5 py-0.5"));
+  const sub = document.createElement("div");
+  sub.className = `text-xs mt-0.5 break-words ${line.color || "text-slate-400"}`;
+  sub.textContent = line.text;
+  text.append(head, sub);
+
+  const actions = document.createElement("div");
+  actions.className = "flex flex-wrap gap-2";
+  actions.append(...buttons);
+  row.append(text, actions);
+  li.appendChild(row);
+  return li;
+}
+
+function textSpan(text, className) {
+  const span = document.createElement("span");
+  span.className = className;
+  span.textContent = text;
+  return span;
+}
+
+const QUEUE_BUTTONS = {
+  plain: "border border-slate-700 hover:bg-slate-800 text-slate-300",
+  primary: "border border-indigo-600 bg-indigo-600 hover:bg-indigo-500 text-white",
+  quiet: "border border-transparent text-slate-400 hover:text-slate-200",
+};
+
+function queueButton(label, look, onClick) {
+  const btn = chip(label, "", () => onClick(btn));
+  btn.className = `rounded-lg px-3 py-1.5 text-sm disabled:opacity-50 ${QUEUE_BUTTONS[look]}`;
+  return btn;
+}
+
+function storyButtons(item) {
+  const buttons = [];
+  if (item.status === "done" && item.present) {
+    const link = document.createElement("a");
+    link.href = `/api/downloads/${encodeURIComponent(item.category)}/${encodeURIComponent(item.filename)}`;
+    link.setAttribute("download", "");
+    link.className = `rounded-lg px-3 py-1.5 text-sm ${QUEUE_BUTTONS.plain}`;
+    link.textContent = "Save file";
+    buttons.push(link);
+  }
+  if (!canChange(item)) return buttons;
+  const act = (path) => (btn) => queueAction(`${item.item_id}/${path}`, btn);
+  if (item.status === "downloading") buttons.push(queueButton("Cancel", "plain", act("remove")));
+  if (item.status === "queued") buttons.push(queueButton("Remove", "plain", act("remove")));
+  if (item.status === "error") {
+    buttons.push(queueButton("Try again", "primary", act("retry")), queueButton("Dismiss", "quiet", act("remove")));
+  }
+  return buttons;
+}
+
+// What waits of a batch, as one row that unfolds.
+function batchEntry(group, position) {
+  const { batch_id: id, batch_label: label, batch_total: total, format } = group[0];
+  const open = state.openBatches.has(id);
+  return {
+    key: id,
+    sig: JSON.stringify([group, position, open]),
+    build: () => {
+      const toggle = queueButton(open ? "Hide" : "Show", "quiet", () => {
+        if (open) state.openBatches.delete(id);
+        else state.openBatches.add(id);
+        renderQueue();
+        $("queue-waiting").rows.get(id)?.el.querySelector("[aria-expanded]").focus(); // it was rebuilt
+      });
+      toggle.setAttribute("aria-expanded", String(open));
+      const buttons = [toggle];
+      if (canChange(group[0])) {
+        buttons.push(
+          queueButton("Remove all", "plain", (btn) => {
+            if (confirm(`Take ${countStories(group.length)} off the queue?`)) queueAction(`batch/${id}/remove`, btn);
+          }),
+        );
+      }
+      const li = queueRow({
+        position,
+        title: `${countStories(group.length)} from “${label}”`,
+        format,
+        line: { text: `Added ${whenText(group[0].added_at)}${byWhom(group[0])}, ${total} in all` },
+        buttons,
+      });
+      if (open) {
+        const list = document.createElement("ul");
+        list.className = "q-scroll max-h-80 overflow-y-auto border-t border-slate-800 divide-y divide-slate-800/60 pl-8";
+        list.append(...group.map((item) => queueRow({ title: item.title, authors: item.authors, format: item.format, line: waitingLine(item), buttons: storyButtons(item) })));
+        li.appendChild(list);
+      }
+      return li;
+    },
+  };
+}
+
+$("queue-retry-all").addEventListener("click", (e) => queueAction("retry-failed", e.currentTarget));
+$("queue-clear").addEventListener("click", (e) => queueAction("clear", e.currentTarget));
 
 // The sticky bars shift the page down while visible so they never cover the
 // header — mirrors the #connection-banner fixed idiom. #search-bar and
@@ -1131,7 +1472,7 @@ function syncBarPadding() {
   document.body.style.paddingTop = h ? `${h}px` : "";
 }
 
-function renderDlCounts(done, skipped, error) {
+function renderDlCounts({ done = 0, skipped = 0, error = 0 }) {
   $("progress-counts").innerHTML =
     `<span class="text-emerald-400">${done} done</span>` +
     `<span class="text-slate-400">${skipped} skipped</span>` +
@@ -1139,6 +1480,7 @@ function renderDlCounts(done, skipped, error) {
 }
 
 $("dl-bar-close").addEventListener("click", () => {
+  state.dlBarDismissed = true;
   clearTimeout(state.dlHideTimer);
   startBarFade($("dl-bar"), "dlFadeTimer");
 });
